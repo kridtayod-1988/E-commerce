@@ -8,10 +8,19 @@ const DEFAULT_SETTINGS = {
     tracking_url: "https://track.thailandpost.com/?track={tracking}",
   },
   email: { notify_paid: true, notify_shipped: true },
+  shop: {
+    closed_enabled: false,
+    closed_message: "",
+  },
+  turnstile: {
+    enabled: false,
+    site_key: "",
+    secret_key: "",
+  },
   line: {
     group_enabled: false,
     individual_enabled: false,
-    groups: [],                       // [{ id, label, role: 'all'|'orders'|'finance' }]
+    groups: [],
     channel_access_token: "",
     channel_secret: "",
   },
@@ -24,7 +33,6 @@ export async function getSettings(env) {
     try { saved = JSON.parse(row.value); } catch { saved = {}; }
   }
   const merged = { ...structuredClone(DEFAULT_SETTINGS), ...saved };
-  // ย้าย group_ids รูปแบบเก่า → groups (ครั้งแรกหลังอัปเดต)
   if (!Array.isArray(merged.line.groups) && Array.isArray(merged.line.group_ids)) {
     merged.line.groups = merged.line.group_ids.map((id) => ({ id: String(id), label: "", role: "all" }));
   }
@@ -44,12 +52,21 @@ export function publicTheme(settings) {
   return { preset: t.preset, bg: t.bg, brand: t.brand, brandStrong: t.brandStrong, accent: t.accent };
 }
 
-// ข้อมูลที่ส่งกลับให้หน้า admin (ปกปิด token/secret)
+// ข้อมูลที่ส่งกลับให้หน้า admin (ปกปิด secret)
 export function publicSettings(s) {
   return {
     theme: s.theme,
     shipping: s.shipping,
     email: s.email,
+    shop: {
+      closed_enabled: Boolean(s.shop.closed_enabled),
+      closed_message: s.shop.closed_message || "",
+    },
+    turnstile: {
+      enabled: Boolean(s.turnstile.enabled),
+      site_key: s.turnstile.site_key || "",
+      has_secret: Boolean(s.turnstile.secret_key),
+    },
     line: {
       group_enabled: Boolean(s.line.group_enabled),
       individual_enabled: Boolean(s.line.individual_enabled),

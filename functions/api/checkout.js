@@ -2,6 +2,8 @@ import { json, fail, readJson, now, isEmail } from "../lib/http.js";
 import { stripeRequest } from "../lib/stripe.js";
 import { orderNumber, releaseOrder } from "../lib/orders.js";
 import { randomToken, rateLimit, clientIp } from "../lib/security.js";
+import { getSettings } from "../lib/settings.js";
+import { verifyTurnstile } from "../lib/turnstile.js";
 import { calcDiscount, couponError } from "./coupon.js";
 
 const MAX_LINES = 20;
@@ -17,6 +19,21 @@ export async function onRequestPost({ request, env }) {
 
   const body = await readJson(request);
   if (!body) return fail("bad_request", "รูปแบบข้อมูลไม่ถูกต้อง");
+
+  const settings = await getSettings(env);
+
+  // ── โหมดปิดขายชั่วคราว — บังคับฝั่งเซิร์ฟเวอร์ (แม้แคชหน้าเว็บยังเก่าก็สั่งซื้อไม่ได้) ──
+  if (settings.shop?.closed_enabled) {
+    return fail("shop_closed", settings.shop.closed_message || "ร้านปิดรับคำสั่งซื้อชั่วคราว กรุณากลับมาใหม่ภายหลังค่ะ", 503);
+  }
+
+  // ── Turnstile CAPTCHA (ถ้าเปิดใช้) ──
+  if (settings.turnstile?.enabled && settings.turnstile.site_key && settings.turnstile.secret_key) {
+    const token = String(body.turnstile_token || "");
+    if (!token) return fail("captcha_missing", "กรุณายืนยันว่าคุณไม่ใช่บอท (Turnstile) ก่อนชำระเงิน", 400);
+    const captchaOk = await verifyTurnstile(settings.turnstile.secret_key, token, clientIp(request));
+    if (!captchaOk) return fail("captcha_failed", "การยืนยัน Turnstile ไม่ผ่าน กรุณาลองอีกครั้ง", 403);
+  }
 
   const items = Array.isArray(body.items) ? body.items : [];
   if (items.length === 0 || items.length > MAX_LINES) return fail("bad_items", "ตะกร้าว่างเปล่า หรือมีรายการเกินจำนวนที่รองรับ (สูงสุด 20 รายการ)");

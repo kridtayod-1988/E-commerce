@@ -1,4 +1,4 @@
-// /admin-api/* — ระบบหลังบ้านครบชุด (พร้อม audit trail + rate limit + magic-byte รูปภาพ)
+// /admin-api/* — ระบบหลังบ้านครบชุด (audit trail + rate limit + magic-byte + ปิดขาย/Turnstile/หมวดสินค้า)
 import { json, fail, readJson, now, bangkokDate } from "../lib/http.js";
 import { verifySession, makeSessionCookie, clearSessionCookie, sha256Hex, timingSafeEqual, randomToken, rateLimit, clientIp } from "../lib/security.js";
 import { logAudit } from "../lib/audit.js";
@@ -101,6 +101,7 @@ export async function onRequest({ request, env, params }) {
     if (segs[1] === "transactions" && segs.length === 4 && method === "POST" && segs[3] === "delete") return deleteTransaction(request, env, segs[2]);
     if (segs[1] === "sales-daily" && method === "GET") return salesDaily(request, env);
     if (segs[1] === "sales-products" && method === "GET") return salesProducts(request, env);
+    if (segs[1] === "sales-categories" && method === "GET") return salesCategories(request, env);
     if (segs[1] === "quarterly" && method === "GET") return quarterly(request, env);
     if (segs[1] === "reports" && segs.length === 2 && method === "GET") return listReports(request, env);
     if (segs[1] === "reports" && segs.length === 2 && method === "POST") return storeReport(request, env);
@@ -115,7 +116,7 @@ export async function onRequest({ request, env, params }) {
   return fail("not_found", "ไม่พบเส้นทาง", 404);
 }
 
-/* ════════ เข้าสู่ระบบ (rate limit + audit) ════════ */
+/* ════════ เข้าสู่ระบบ ════════ */
 async function login(request, env) {
   const ip = clientIp(request);
   const rl = await rateLimit(env, `login:${ip}`, 5, 15 * 60 * 1000);
@@ -149,7 +150,7 @@ async function stats(env) {
   return json({ ok: true, stats: row });
 }
 
-/* ════════ ตั้งค่าร้าน ════════ */
+/* ════════ ตั้งค่าร้าน (ธีม/ขนส่ง/อีเมล/ปิดขาย/Turnstile/LINE) ════════ */
 const HEX = /^#[0-9a-fA-F]{6}$/;
 const LINE_ID_RE = /^(C|U)[0-9a-fA-F]{16,}$/;
 
@@ -185,6 +186,19 @@ async function updateSettings(request, env) {
     if (body.email.notify_shipped !== undefined) email.notify_shipped = Boolean(body.email.notify_shipped);
   }
 
+  const shop = { ...current.shop };
+  if (body?.shop && typeof body.shop === "object") {
+    if (body.shop.closed_enabled !== undefined) shop.closed_enabled = Boolean(body.shop.closed_enabled);
+    if (body.shop.closed_message !== undefined) shop.closed_message = String(body.shop.closed_message).slice(0, 300);
+  }
+
+  const turnstile = { ...current.turnstile };
+  if (body?.turnstile && typeof body.turnstile === "object") {
+    if (body.turnstile.enabled !== undefined) turnstile.enabled = Boolean(body.turnstile.enabled);
+    if (body.turnstile.site_key !== undefined) turnstile.site_key = String(body.turnstile.site_key).trim().slice(0, 120);
+    if (body.turnstile.secret_key !== undefined) turnstile.secret_key = String(body.turnstile.secret_key).trim().slice(0, 200);
+  }
+
   const line = { ...current.line };
   if (body?.line && typeof body.line === "object") {
     if (body.line.group_enabled !== undefined) line.group_enabled = Boolean(body.line.group_enabled);
@@ -204,7 +218,7 @@ async function updateSettings(request, env) {
     if (body.line.channel_secret !== undefined) line.channel_secret = String(body.line.channel_secret).trim();
   }
 
-  const next = { theme, shipping, email, line };
+  const next = { theme, shipping, email, shop, turnstile, line };
   await saveSettings(env, next);
   await logAudit(env, request, "settings_update", Object.keys(body || {}).join(","));
   return json({ ok: true, settings: publicSettings(next) });
@@ -290,7 +304,6 @@ async function saveProduct(request, env, existing) {
   if (img instanceof File && img.size > 0) {
     if (!IMAGE_EXT[img.type]) return fail("bad_image", "รูปต้องเป็น JPG, PNG หรือ WEBP เท่านั้น");
     if (img.size > IMAGE_MAX_BYTES) return fail("image_too_large", "รูปต้องมีขนาดไม่เกิน 5MB");
-    // ตรวจ magic bytes จริง ไม่เชื่อ MIME ที่ผู้ส่งอ้าง (กันอัปโหลดไฟล์แปลงปลอมเป็นรูป)
     const ab = await img.arrayBuffer();
     const sniffed = sniffImageType(ab);
     if (!sniffed) return fail("bad_image", "ไฟล์นี้ไม่ใช่รูปภาพที่ถูกต้อง");
@@ -444,7 +457,7 @@ async function deleteCoupon(request, env, id) {
   return json({ ok: true });
 }
 
-/* ════════ คำสั่งซื้อ / จัดส่ง / เข้ารับพัสดุ ════════ */
+/* ════════ คำสั่งซื้อ / จัดส่ง ════════ */
 async function listOrders(request, env) {
   const status = new URL(request.url).searchParams.get("status") || "";
   let sql = `SELECT o.*, (SELECT json_group_array(json_object('name', oi.name_snapshot, 'qty', oi.qty, 'type', oi.type, 'price', oi.price_thb))
@@ -483,7 +496,7 @@ async function shipOrder(request, env, id) {
   return json({ ok: true });
 }
 
-/* ════════ การเงิน: สมุดรายรับรายจ่าย + บันทึกยอดขาย + รายงานภาษี ════════ */
+/* ════════ การเงิน ════════ */
 function quarterMonths(year, q) {
   const start = (q - 1) * 3 + 1;
   return [0, 1, 2].map((i) => `${year}-${String(start + i).padStart(2, "0")}`);
@@ -592,6 +605,30 @@ async function salesProducts(request, env) {
   return json({ ok: true, year, rows: results });
 }
 
+// ยอดขายแยกตามหมวดสินค้า — รองรับทั้งทั้งปี (year) และรายไตรมาส (q=YYYY-Qn)
+async function salesCategories(request, env) {
+  const url = new URL(request.url);
+  const year = url.searchParams.get("year") || bangkokDate().slice(0, 4);
+  const quarter = url.searchParams.get("q") || "";
+  let e;
+  if (/^\d{4}-Q[1-4]$/.test(quarter)) {
+    e = epochRange("quarterly", quarter);
+  } else {
+    if (!/^\d{4}$/.test(year)) return fail("bad_year", "รูปแบบปีไม่ถูกต้อง");
+    e = epochRange("yearly", year);
+  }
+  const { results } = await env.DB.prepare(
+    `SELECT COALESCE(NULLIF(p.category, ''), 'ไม่ระบุหมวด') AS category,
+            SUM(oi.qty) AS qty, SUM(oi.qty * oi.price_thb) AS revenue, COUNT(DISTINCT o.id) AS orders
+     FROM order_items oi
+     JOIN orders o ON o.id = oi.order_id
+     JOIN products p ON p.id = oi.product_id
+     WHERE o.status IN ('paid','shipped') AND o.created_at >= ?1 AND o.created_at < ?2
+     GROUP BY category ORDER BY revenue DESC LIMIT 25`
+  ).bind(e.start, e.end).all();
+  return json({ ok: true, rows: results });
+}
+
 async function quarterly(request, env) {
   const year = new URL(request.url).searchParams.get("year") || bangkokDate().slice(0, 4);
   if (!/^\d{4}$/.test(year)) return fail("bad_year", "รูปแบบปีไม่ถูกต้อง");
@@ -639,8 +676,15 @@ async function buildSnapshot(env, periodType, period) {
      WHERE o.status IN ('paid','shipped') AND o.created_at >= ?1 AND o.created_at < ?2
      GROUP BY oi.name_snapshot ORDER BY qty DESC LIMIT 10`
   ).bind(e.start, e.end).all();
+  const { results: categorySales } = await env.DB.prepare(
+    `SELECT COALESCE(NULLIF(p.category, ''), 'ไม่ระบุหมวด') AS category,
+            SUM(oi.qty) AS qty, SUM(oi.qty * oi.price_thb) AS revenue
+     FROM order_items oi JOIN orders o ON o.id = oi.order_id JOIN products p ON p.id = oi.product_id
+     WHERE o.status IN ('paid','shipped') AND o.created_at >= ?1 AND o.created_at < ?2
+     GROUP BY category ORDER BY revenue DESC LIMIT 20`
+  ).bind(e.start, e.end).all();
 
-  const snapshot = { categories, topProducts };
+  const snapshot = { categories, topProducts, categorySales };
   if (periodType === "yearly" || periodType === "quarterly") {
     snapshot.monthly = (await env.DB.prepare(
       `SELECT substr(occurred_on, 1, 7) AS ym,
@@ -687,7 +731,6 @@ function prevMonth(ym) {
   return `${y}-${String(m).padStart(2, "0")}`;
 }
 
-// เก็บรายงานงวดที่จบไปแล้วโดยอัตโนมัติ (เดือน/ไตรมาส/ปีก่อนหน้า) — ทำงานตอนเปิดหน้าการเงิน
 async function ensureAutoReports(env) {
   const today = bangkokDate();
   const year = today.slice(0, 4);
@@ -742,7 +785,7 @@ async function reportCsv(env, id) {
   const snap = JSON.parse(row.snapshot_json || "{}");
   const escCsv = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
   const lines = [];
-  lines.push(["รายงานยอดขาย/การเงิน", "", ""]); 
+  lines.push(["รายงานยอดขาย/การเงิน", "", ""]);
   lines.push(["ประเภท", { daily: "รายวัน", monthly: "รายเดือน", quarterly: "รายไตรมาส", yearly: "รายปี" }[row.period_type] || row.period_type, ""]);
   lines.push(["งวด", row.period, ""]);
   lines.push(["รายรับ (บาท)", row.income_thb, ""], ["รายจ่าย (บาท)", row.expense_thb, ""], ["กำไรสุทธิ (บาท)", row.profit_thb, ""]);
@@ -755,6 +798,11 @@ async function reportCsv(env, id) {
   if (Array.isArray(snap.daily) && snap.daily.length) {
     lines.push(["บันทึกยอดขายรายวัน", "ออเดอร์", "รายรับ"]);
     for (const d of snap.daily) lines.push([d.day, d.orders, d.revenue]);
+    lines.push([""]);
+  }
+  if (Array.isArray(snap.categorySales) && snap.categorySales.length) {
+    lines.push(["ยอดขายแยกตามหมวดสินค้า", "จำนวนชิ้น", "รายรับ (บาท)"]);
+    for (const c of snap.categorySales) lines.push([c.category, c.qty, c.revenue]);
     lines.push([""]);
   }
   if (Array.isArray(snap.categories) && snap.categories.length) {
