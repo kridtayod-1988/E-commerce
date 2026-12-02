@@ -1,4 +1,4 @@
-// แผงผู้ดูแล — ภาพรวม / สินค้า / คูปอง / คำสั่งซื้อ / การเงิน / ตั้งค่า (+audit)
+// แผงผู้ดูแล — ภาพรวม / สินค้า / คูปอง / คำสั่งซื้อ / การเงิน / ตั้งค่า (+ปิดขาย/Turnstile/audit)
 import { api, esc, thb, fmtDate, imgOr, toast } from "./core.js";
 
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -96,7 +96,8 @@ async function renderDash() {
       <div class="kpi"><span>จัดส่งแล้ว</span><strong>${s.shipped_orders}</strong></div>
       <div class="kpi"><span>สินค้าทั้งหมด</span><strong>${s.products}</strong></div>
       <div class="kpi${s.low_stock ? " warn" : ""}"><span>สต๊อกใกล้หมด (≤5)</span><strong>${s.low_stock}</strong></div>
-    </div>`;
+    </div>
+    ${state.settings?.shop?.closed_enabled ? `<div class="notice warn">🚧 ร้านอยู่ในโหมดปิดขายชั่วคราวอยู่ — ปิดได้ที่แท็บตั้งค่า</div>` : ""}`;
 }
 
 /* ════════ สินค้า ════════ */
@@ -231,15 +232,16 @@ function orderCardHtml(o) {
 /* ════════ การเงิน ════════ */
 async function renderFinance() {
   const year = state.financeYear;
-  const [data, tx, daily, products, quarterlyData, reports] = await Promise.all([
+  const [data, tx, daily, products, categories, quarterlyData, reports] = await Promise.all([
     api(`/admin-api/finance/summary?year=${year}`),
     api(`/admin-api/finance/transactions?year=${year}`),
     api(`/admin-api/finance/sales-daily?month=${state.financeMonth}`),
     api(`/admin-api/finance/sales-products?year=${year}`),
+    api(`/admin-api/finance/sales-categories?year=${year}`),
     api(`/admin-api/finance/quarterly?year=${year}`),
     api(`/admin-api/finance/reports`),
   ]);
-  state.financeData = { ...data, quarters: quarterlyData.quarters, reports: reports.reports };
+  state.financeData = { ...data, quarters: quarterlyData.quarters, reports: reports.reports, categorySales: categories.rows };
   state.transactions = tx.transactions;
   state.financeYear = data.year;
 
@@ -259,6 +261,14 @@ async function renderFinance() {
   const productRows = products.rows
     .map((p, i) => `<tr><td>${i + 1}. ${esc(p.name)}</td><td class="num">${p.qty}</td><td class="num">${thb(p.revenue)}</td></tr>`)
     .join("") || `<tr><td colspan="3" class="muted center">ยังไม่มียอดขาย</td></tr>`;
+  const catTotal = categories.rows.reduce((n, c) => n + c.revenue, 0);
+  const catSalesRows = categories.rows
+    .map((c) => {
+      const share = catTotal ? Math.round((c.revenue / catTotal) * 100) : 0;
+      return `<tr><td>${esc(c.category)}</td><td class="num">${c.qty}</td><td class="num">${thb(c.revenue)}</td>
+        <td><div class="share-bar"><i data-share="${share}"></i></div></td><td class="num">${share}%</td></tr>`;
+    })
+    .join("") || `<tr><td colspan="5" class="muted center">ยังไม่มียอดขาย</td></tr>`;
   const quarterRows = quarterlyData.quarters
     .map((q) => `<tr>
       <td><strong>ไตรมาส ${q.q}</strong><div class="muted sm">${QUARTER_RANGE[q.q]}</div></td>
@@ -363,6 +373,13 @@ async function renderFinance() {
           <tbody>${dailyRows}</tbody>
         </table>
       </div>
+      <h2>🧺 ยอดขายแยกตามหมวดสินค้า (ปี ${year})</h2>
+      <div class="table-wrap">
+        <table class="admin-table">
+          <thead><tr><th>หมวดสินค้า</th><th class="num">ชิ้น</th><th class="num">รายรับ</th><th>สัดส่วน</th><th class="num">%</th></tr></thead>
+          <tbody>${catSalesRows}</tbody>
+        </table>
+      </div>
       <h2>🏆 สินค้าขายดี (ปี ${year})</h2>
       <div class="table-wrap">
         <table class="admin-table">
@@ -402,6 +419,9 @@ async function renderFinance() {
         </table>
       </div>
     </div>`;
+
+  // เติมแถบสัดส่วน (CSSOM — ปลอดภัยต่อ CSP)
+  main.querySelectorAll(".share-bar i").forEach((el) => { el.style.width = (el.dataset.share || 0) + "%"; });
 
   $("#finance-year").addEventListener("change", (e) => {
     state.financeYear = e.target.value;
@@ -469,6 +489,9 @@ function showReportDialog(r) {
   if (Array.isArray(snap.daily) && snap.daily.length) {
     parts.push(`<h3>บันทึกยอดขายรายวัน</h3><table class="admin-table"><thead><tr><th>วันที่</th><th class="num">ออเดอร์</th><th class="num">รายรับ</th></tr></thead><tbody>${snap.daily.map((d) => `<tr><td class="mono">${esc(d.day)}</td><td class="num">${d.orders}</td><td class="num">${thb(d.revenue)}</td></tr>`).join("")}</tbody></table>`);
   }
+  if (Array.isArray(snap.categorySales) && snap.categorySales.length) {
+    parts.push(`<h3>ยอดขายแยกตามหมวดสินค้า</h3><table class="admin-table"><thead><tr><th>หมวด</th><th class="num">ชิ้น</th><th class="num">รายรับ</th></tr></thead><tbody>${snap.categorySales.map((c) => `<tr><td>${esc(c.category)}</td><td class="num">${c.qty}</td><td class="num">${thb(c.revenue)}</td></tr>`).join("")}</tbody></table>`);
+  }
   if (Array.isArray(snap.categories) && snap.categories.length) {
     parts.push(`<h3>รายจ่ายตามหมวด</h3><table class="admin-table"><tbody>${snap.categories.map((c) => `<tr><td>${esc(c.category)}</td><td class="num">${thb(c.total)}</td></tr>`).join("")}</tbody></table>`);
   }
@@ -522,6 +545,14 @@ async function renderSettings() {
       </div>
 
       <div class="card pad settings-card">
+        <h2>🚧 โหมดปิดขายชั่วคราว</h2>
+        <p class="muted sm">เมื่อเปิด: หน้าร้านขึ้นแบนเนอร์ ปุ่มสั่งซื้อปิด และ API ชำระเงินถูกบล็อกทันทีที่เซิร์ฟเวอร์ (ตะกร้าลูกค้ายังเก็บไว้ให้)</p>
+        <label class="check"><input type="checkbox" id="closed-enabled" ${s.shop.closed_enabled ? "checked" : ""}> ปิดรับคำสั่งซื้อชั่วคราว</label>
+        <label class="field"><span>ข้อความแจ้งลูกค้า</span><textarea id="closed-message" rows="2" maxlength="300" placeholder="เช่น ร้านปิดรับออเดอร์ 10–15 มิ.ย. จะกลับมาเปิดขายใหม่ทันทีค่ะ">${esc(s.shop.closed_message || "")}</textarea></label>
+        <button class="btn primary" id="save-closed">บันทึกโหมดปิดขาย</button>
+      </div>
+
+      <div class="card pad settings-card">
         <h2>🚚 ระบบขนส่ง / เข้ารับพัสดุ</h2>
         <label class="field"><span>ขนส่งหลักของร้าน</span>
           <select id="ship-provider">${PROVIDERS.map((p) => `<option${s.shipping.provider === p ? " selected" : ""}>${esc(p)}</option>`).join("")}</select>
@@ -538,6 +569,15 @@ async function renderSettings() {
         <label class="check"><input type="checkbox" id="email-paid" ${s.email.notify_paid ? "checked" : ""}> ส่งอีเมลเมื่อลูกค้าชำระเงินสำเร็จ</label>
         <label class="check"><input type="checkbox" id="email-shipped" ${s.email.notify_shipped ? "checked" : ""}> ส่งอีเมลเมื่อจัดส่งแล้ว (พร้อมเลขพัสดุ)</label>
         <button class="btn primary" id="save-email">บันทึกการอีเมล</button>
+      </div>
+
+      <div class="card pad settings-card">
+        <h2>🤖 Turnstile CAPTCHA (หน้าชำระเงิน)</h2>
+        <p class="muted sm">สมัครฟรีที่ dash.cloudflare.com → Turnstile → Add site (ใส่โดเมนร้าน) แล้วนำคีย์มาใส่ — กันบอทสั่งซื้ออัตโนมัติ</p>
+        <label class="check"><input type="checkbox" id="ts-enabled" ${s.turnstile.enabled ? "checked" : ""}> เปิดใช้ Turnstile บนหน้าชำระเงิน</label>
+        <label class="field"><span>Site Key (สาธารณะ)</span><input id="ts-site-key" value="${esc(s.turnstile.site_key || "")}" placeholder="0x4AAAAAAA..."></label>
+        <label class="field"><span>Secret Key ${s.turnstile.has_secret ? "(ตั้งค่าแล้ว — ใส่ใหม่เพื่อเปลี่ยน)" : ""}</span><input type="password" id="ts-secret" autocomplete="new-password" placeholder="ใส่เฉพาะเมื่อต้องการเปลี่ยน"></label>
+        <button class="btn primary" id="save-turnstile">บันทึก Turnstile</button>
       </div>
 
       <div class="card pad settings-card">
@@ -576,8 +616,10 @@ async function renderSettings() {
     </div>`;
 
   bindThemeSection();
+  bindClosedSection();
   bindShippingSection();
   bindEmailSection();
+  bindTurnstileSection();
   bindLineSection();
   renderLineGroups();
 }
@@ -625,6 +667,18 @@ function bindThemeSection() {
   });
 }
 
+function bindClosedSection() {
+  $("#save-closed").addEventListener("click", async () => {
+    try {
+      await api("/admin-api/settings", {
+        body: { shop: { closed_enabled: $("#closed-enabled").checked, closed_message: $("#closed-message").value.trim() } },
+      });
+      state.settings.shop.closed_enabled = $("#closed-enabled").checked;
+      toast($("#closed-enabled").checked ? "เปิดโหมดปิดขายแล้ว — ลูกค้าสั่งซื้อไม่ได้ทันที" : "เปิดขายตามปกติแล้ว");
+    } catch (err) { toast(err.message, true); }
+  });
+}
+
 function bindShippingSection() {
   $("#save-shipping").addEventListener("click", async () => {
     try {
@@ -650,6 +704,19 @@ function bindEmailSection() {
         body: { email: { notify_paid: $("#email-paid").checked, notify_shipped: $("#email-shipped").checked } },
       });
       toast("บันทึกการตั้งค่าอีเมลแล้ว");
+    } catch (err) { toast(err.message, true); }
+  });
+}
+
+function bindTurnstileSection() {
+  $("#save-turnstile").addEventListener("click", async () => {
+    const body = { enabled: $("#ts-enabled").checked, site_key: $("#ts-site-key").value.trim() };
+    const secret = $("#ts-secret").value.trim();
+    if (secret) body.secret_key = secret;
+    try {
+      await api("/admin-api/settings", { body: { turnstile: body } });
+      toast("บันทึก Turnstile แล้ว — หน้าชำระเงินจะใช้ CAPTCHA หลังลูกค้ารีเฟรช (สูงสุด ~1 นาที)");
+      loadTab("settings");
     } catch (err) { toast(err.message, true); }
   });
 }
@@ -759,7 +826,7 @@ main.addEventListener("click", async (e) => {
   if (act === "print-statement") printYearlyStatement(state.financeData, state.financeYear);
   if (act === "print-quarter") {
     const q = Number(el.dataset.q);
-    printQuarterlyStatement(state.financeData, state.financeYear, q);
+    printQuarterlyStatement(state.financeData, state.financeYear, q).catch((err) => toast(err.message, true));
   }
   if (act === "store-quarter") {
     try {
@@ -914,7 +981,7 @@ cf.addEventListener("submit", async (e) => {
   }
 });
 
-/* ════════ พิมพ์: ใบปะหน้า / ใบสรุปประจำปี / ใบสรุปไตรมาส ════════ */
+/* ════════ พิมพ์ ════════ */
 function printLabel(o) {
   document.getElementById("print-area").innerHTML = `
     <div class="parcel-label">
@@ -946,6 +1013,10 @@ function printYearlyStatement(data, year) {
   const catRows = (data?.expenseCategories || [])
     .map((c) => `<tr><td>${esc(c.category)}</td><td class="num">${thb(c.total)}</td></tr>`)
     .join("");
+  const catTotal = (data?.categorySales || []).reduce((n, c) => n + c.revenue, 0);
+  const catSalesRows = (data?.categorySales || [])
+    .map((c) => `<tr><td>${esc(c.category)}</td><td class="num">${c.qty}</td><td class="num">${thb(c.revenue)}</td><td class="num">${catTotal ? Math.round((c.revenue / catTotal) * 100) : 0}%</td></tr>`)
+    .join("");
   const y = data?.yearSummary || { income: 0, expense: 0, profit: 0 };
   document.getElementById("print-area").innerHTML = `
     <div class="statement">
@@ -956,6 +1027,7 @@ function printYearlyStatement(data, year) {
         <tbody>${monthRows || `<tr><td colspan="4">ไม่มีข้อมูล</td></tr>`}</tbody>
         <tfoot><tr><td><strong>รวมทั้งปี</strong></td><td class="num"><strong>${thb(y.income)}</strong></td><td class="num"><strong>${thb(y.expense)}</strong></td><td class="num"><strong>${thb(y.profit)}</strong></td></tr></tfoot>
       </table>
+      ${catSalesRows ? `<table><thead><tr><th>ยอดขายแยกตามหมวดสินค้า</th><th class="num">ชิ้น</th><th class="num">รายรับ (บาท)</th><th class="num">สัดส่วน</th></tr></thead><tbody>${catSalesRows}</tbody></table>` : ""}
       <table>
         <thead><tr><th>รายจ่ายตามหมวดหมู่</th><th class="num">จำนวนเงิน (บาท)</th></tr></thead>
         <tbody>${catRows || `<tr><td colspan="2">ไม่มีข้อมูล</td></tr>`}</tbody>
@@ -967,12 +1039,18 @@ function printYearlyStatement(data, year) {
   window.print();
 }
 
-function printQuarterlyStatement(data, year, q) {
+async function printQuarterlyStatement(data, year, q) {
   const be = Number(year) + 543;
   const qYms = quarterYmList(year, q);
   const months = (data?.monthly || []).filter((m) => qYms.includes(m.ym));
   const qRow = (data?.quarters || []).find((x) => x.q === q) || { income: 0, expense: 0, profit: 0, orders_count: 0, items_count: 0 };
   const monthRows = months.map((m) => `<tr><td>${esc(monthLabel(m.ym))}</td><td class="num">${thb(m.income)}</td><td class="num">${thb(m.expense)}</td><td class="num">${thb(m.income - m.expense)}</td></tr>`).join("") || `<tr><td colspan="4">ไม่มีข้อมูลในไตรมาสนี้</td></tr>`;
+  let catSalesRows = "";
+  try {
+    const r = await api(`/admin-api/finance/sales-categories?year=${year}&q=${year}-Q${q}`);
+    const total = r.rows.reduce((n, c) => n + c.revenue, 0);
+    catSalesRows = r.rows.map((c) => `<tr><td>${esc(c.category)}</td><td class="num">${c.qty}</td><td class="num">${thb(c.revenue)}</td><td class="num">${total ? Math.round((c.revenue / total) * 100) : 0}%</td></tr>`).join("");
+  } catch { /* ไม่มีก็ข้าม */ }
   document.getElementById("print-area").innerHTML = `
     <div class="statement">
       <h1>ใบสรุปรายรับ – รายจ่าย รายไตรมาส</h1>
@@ -982,6 +1060,7 @@ function printQuarterlyStatement(data, year, q) {
         <tbody>${monthRows}</tbody>
         <tfoot><tr><td><strong>รวมไตรมาส ${q}</strong></td><td class="num"><strong>${thb(qRow.income)}</strong></td><td class="num"><strong>${thb(qRow.expense)}</strong></td><td class="num"><strong>${thb(qRow.profit)}</strong></td></tr></tfoot>
       </table>
+      ${catSalesRows ? `<table><thead><tr><th>ยอดขายแยกตามหมวดสินค้า</th><th class="num">ชิ้น</th><th class="num">รายรับ (บาท)</th><th class="num">สัดส่วน</th></tr></thead><tbody>${catSalesRows}</tbody></table>` : ""}
       <p>จำนวนออเดอร์ที่ชำระเงิน: <strong>${qRow.orders_count}</strong> รายการ · จำนวนสินค้า <strong>${qRow.items_count}</strong> ชิ้น</p>
       <p class="fine">เอกสารนี้จัดทำเพื่อประกอบการยื่นแบบภาษีรายงวด เช่น ภ.ง.ด.30 (ภาษีมูลค่าเพิ่ม — กรณีจดทะเบียน) หรือเตรียมข้อมูล ภ.ง.ด.94 (กึ่งปี) / ภ.ง.ด.90 (รายปี) — ควรให้ผู้ทำบัญชี/ที่ปรึกษาภาษีตรวจสอบก่อนยื่นต่อกรมสรรพากร</p>
       <p>จัดทำเมื่อ ${esc(new Date().toLocaleString("th-TH"))}</p>

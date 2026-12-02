@@ -1,10 +1,26 @@
-// หน้าร้าน SPA — home/product/cart/checkout/order/legal + ธีมสีไดนามิก + คูปอง
+// หน้าร้าน SPA — home/product/cart/checkout/order/legal + ธีมไดนามิก + คูปอง + Turnstile + โหมดปิดขาย
 import { SHOP } from "./config.js";
 import { api, esc, thb, fmtDate, imgOr, toast } from "./core.js";
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const app = document.getElementById("app");
 let routeSeq = 0;
+
+/* ── สถานะร้านจาก /api/config (โทนสี / ปิดขาย / Turnstile) ── */
+let shopClosed = { enabled: false, message: "" };
+let turnstileCfg = { enabled: false, siteKey: "" };
+let turnstileToken = "";
+let turnstileWidgetId = null;
+let turnstileScriptLoaded = false;
+
+function ensureTurnstileScript() {
+  if (turnstileScriptLoaded) return;
+  turnstileScriptLoaded = true;
+  const s = document.createElement("script");
+  s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+  s.async = true;
+  document.head.appendChild(s);
+}
 
 /* ── ตะกร้า (localStorage) ── */
 const CART_KEY = "cart.v1";
@@ -60,6 +76,12 @@ const routes = [
 
 async function render() {
   const seq = ++routeSeq;
+  // เก็บกวาด widget Turnstile เก่า (กัน widget ซ้ำเมื่อเปลี่ยนหน้า)
+  turnstileToken = "";
+  if (window.turnstile && turnstileWidgetId !== null) {
+    try { window.turnstile.remove(turnstileWidgetId); } catch {}
+    turnstileWidgetId = null;
+  }
   const path = location.pathname;
   const url = new URL(location.href);
   const route = routes.find((r) => r.re.test(path));
@@ -92,6 +114,7 @@ async function handleAction(el, e) {
   const act = el.dataset.action;
   if (act === "add" || act === "buy") {
     e.preventDefault();
+    if (shopClosed.enabled) { toast("ร้านปิดรับคำสั่งซื้อชั่วคราวค่ะ", true); return; }
     const slug = el.dataset.slug;
     const qtyEl = el.dataset.qtyTarget ? $(el.dataset.qtyTarget) : null;
     const qty = qtyEl ? Math.max(1, Math.min(10, Number(qtyEl.value) || 1)) : 1;
@@ -167,6 +190,7 @@ async function homeView(_m, url, seq) {
   }
   app.innerHTML = `
     ${heroHtml()}
+    ${shopClosed.enabled ? closedBannerHtml() : ""}
     <section class="container">
       <div class="toolbar">
         <div class="chips" id="chips">
@@ -195,6 +219,10 @@ async function homeView(_m, url, seq) {
   });
 }
 
+function closedBannerHtml() {
+  return `<div class="container"><div class="notice warn closed-banner">🚧 <strong>ปิดรับคำสั่งซื้อชั่วคราว</strong> — ${esc(shopClosed.message || "ร้านปิดรับออเดอร์ชั่วคราว ขออภัยในความไม่สะดวกค่ะ")}</div></div>`;
+}
+
 function heroHtml() {
   const H = SHOP.hero;
   return `
@@ -220,9 +248,9 @@ function badgeHtml(p) {
   return `<span class="badge">พร้อมส่ง</span>`;
 }
 function cardHtml(p) {
-  const disabled = !p.purchasable;
-  const cta = disabled
-    ? `<button class="btn ghost block" disabled>${p.type === "digital" ? "เร็ว ๆ นี้" : "สินค้าหมด"}</button>`
+  const blocked = !p.purchasable || shopClosed.enabled;
+  const cta = blocked
+    ? `<button class="btn ghost block" disabled>${shopClosed.enabled ? "ปิดขายชั่วคราว" : p.type === "digital" ? "เร็ว ๆ นี้" : "สินค้าหมด"}</button>`
     : `<button class="btn primary block" data-action="add" data-slug="${esc(p.slug)}">เพิ่มลงตะกร้า</button>`;
   return `
   <article class="card product-card">
@@ -266,7 +294,7 @@ async function productView([slug], _url, seq) {
   document.title = `${p.name} — ${SHOP.name}`;
   const isDigital = p.type === "digital";
   const stock = p.stock ?? 0;
-  const purchasable = p.purchasable;
+  const purchasable = p.purchasable && !shopClosed.enabled;
   const assure = isDigital
     ? ["ชำระเงินแล้วดาวน์โหลดได้ทันทีจากหน้าคำสั่งซื้อ", "ลิงก์ดาวน์โหลดมีอายุ 30 วัน ใช้ได้สูงสุด 20 ครั้ง", "รองรับลิงก์เข้าถึงสำหรับสินค้าประเภทเนื้อหา/คอร์ส"]
     : ["จัดส่ง 1–3 วันทำการ พร้อมเลขพัสดุสำหรับติดตาม", shipping?.fee > 0 ? `ส่งฟรีเมื่อยอดสั่งซื้อถึง ${thb(shipping.free_from)}` : "ส่งฟรีทุกออเดอร์", "เปลี่ยนไซซ์ได้ภายใน 7 วัน"];
@@ -282,10 +310,11 @@ async function productView([slug], _url, seq) {
         <p class="price-line lg">${p.compare_at ? `<s class="muted">${thb(p.compare_at)}</s>` : ""}<strong>${thb(p.price)}</strong></p>
         <p class="stock-note ${!isDigital && stock > 0 && stock <= 5 ? "warn" : ""}">
           ${isDigital
-            ? (purchasable ? "ไฟล์พร้อมให้ดาวน์โหลดหลังชำระเงิน" : "อยู่ระหว่างเตรียมไฟล์ — พร้อมขายเร็ว ๆ นี้")
+            ? (p.purchasable ? "ไฟล์พร้อมให้ดาวน์โหลดหลังชำระเงิน" : "อยู่ระหว่างเตรียมไฟล์ — พร้อมขายเร็ว ๆ นี้")
             : (stock === 0 ? "สินค้าหมดชั่วคราว" : stock <= 5 ? `เหลือเพียง ${stock} ชิ้นในสต๊อก` : "พร้อมส่ง")}
         </p>
         <p class="desc">${esc(p.description || "")}</p>
+        ${shopClosed.enabled ? `<div class="notice warn">ปิดรับคำสั่งซื้อชั่วคราว — ${esc(shopClosed.message || "กรุณากลับมาใหม่ภายหลังค่ะ")}</div>` : ""}
         ${!isDigital && purchasable ? `
         <div class="qty-stepper" aria-label="จำนวนสินค้า">
           <button type="button" class="btn ghost sm" data-action="pqty-dec" aria-label="ลดจำนวน">−</button>
@@ -293,7 +322,7 @@ async function productView([slug], _url, seq) {
           <button type="button" class="btn ghost sm" data-action="pqty-inc" aria-label="เพิ่มจำนวน">+</button>
         </div>` : ""}
         <div class="actions">
-          <button class="btn primary lg" data-action="add" data-slug="${esc(p.slug)}" data-qty-target="#qty-main" ${purchasable ? "" : "disabled"}>${purchasable ? "เพิ่มลงตะกร้า" : "ยังไม่พร้อมขาย"}</button>
+          <button class="btn primary lg" data-action="add" data-slug="${esc(p.slug)}" data-qty-target="#qty-main" ${purchasable ? "" : "disabled"}>${purchasable ? "เพิ่มลงตะกร้า" : shopClosed.enabled ? "ปิดขายชั่วคราว" : "ยังไม่พร้อมขาย"}</button>
           <button class="btn outline lg" data-action="buy" data-slug="${esc(p.slug)}" data-qty-target="#qty-main" ${purchasable ? "" : "disabled"}>ซื้อเลย</button>
         </div>
         <ul class="assure">${assure.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>
@@ -341,6 +370,7 @@ async function cartView(_m, url, seq) {
   app.innerHTML = `
   <div class="container">
     <h1>ตะกร้าสินค้า</h1>
+    ${shopClosed.enabled ? `<div class="notice warn">ปิดรับคำสั่งซื้อชั่วคราว — ตะกร้าของคุณยังอยู่ครบ กลับมาชำระได้เมื่อร้านเปิดใหม่ค่ะ</div>` : ""}
     <div class="cart-grid">
       <div class="cart-lines">
         ${lines.map(lineHtml).join("")}
@@ -354,7 +384,9 @@ async function cartView(_m, url, seq) {
           <div class="grand"><dt>รวมทั้งสิ้น</dt><dd>${thb(subtotal + shipping)}</dd></div>
         </dl>
         <p class="muted sm">${esc(shipNote)}</p>
-        <a data-link class="btn primary block" href="/checkout">ไปที่การชำระเงิน</a>
+        ${shopClosed.enabled
+          ? `<button class="btn ghost block" disabled>ปิดขายชั่วคราว</button>`
+          : `<a data-link class="btn primary block" href="/checkout">ไปที่การชำระเงิน</a>`}
       </aside>
     </div>
   </div>`;
@@ -383,9 +415,18 @@ function lineHtml(l) {
   </div>`;
 }
 
-/* ── ชำระเงิน (รองรับคูปอง) ── */
+/* ── ชำระเงิน (คูปอง + Turnstile + ปิดขาย) ── */
 async function checkoutView(_m, _url, seq) {
   document.title = `ชำระเงิน — ${SHOP.name}`;
+  if (shopClosed.enabled) {
+    app.innerHTML = `<section class="container pad-lg center">
+      <h1>ปิดรับคำสั่งซื้อชั่วคราว 🚧</h1>
+      <p class="muted">${esc(shopClosed.message || "ร้านปิดรับออเดอร์ชั่วคราว กรุณากลับมาใหม่ภายหลังค่ะ")}</p>
+      <p class="muted sm">ตะกร้าของคุณยังเก็บไว้ให้ครบ — กลับมากดชำระได้เมื่อร้านเปิดใหม่</p>
+      <a data-link class="btn primary" href="/">กลับหน้าร้าน</a>
+    </section>`;
+    return;
+  }
   const data = await fetchCatalog();
   if (seq !== routeSeq) return;
   const bySlug = new Map(data.products.map((p) => [p.slug, p]));
@@ -397,6 +438,7 @@ async function checkoutView(_m, _url, seq) {
   const hasPhysical = lines.some((l) => l.p.type === "physical");
   const shipping = hasPhysical ? (subtotal >= sh.free_from ? 0 : sh.fee) : 0;
   const total = subtotal + shipping;
+  const usingTurnstile = turnstileCfg.enabled && turnstileCfg.siteKey;
 
   app.innerHTML = `
   <div class="container">
@@ -435,12 +477,18 @@ async function checkoutView(_m, _url, seq) {
             <span><strong>บัตรเครดิต / เดบิต</strong><span class="muted sm">ปลอดภัยผ่านหน้าชำระเงินของ Stripe</span></span>
           </label>
         </div>
+        ${usingTurnstile ? `
+        <h2>ยืนยันว่าไม่ใช่บอท</h2>
+        <div class="turnstile-box">
+          <div id="turnstile-widget"></div>
+          <p class="muted sm" id="turnstile-note">กำลังโหลด Cloudflare Turnstile…</p>
+        </div>` : ""}
         <label class="check">
           <input type="checkbox" name="consent" required>
           <span>ข้าพเจ้ายอมรับ<a href="/terms" target="_blank" rel="noopener">เงื่อนไขการใช้บริการ</a>และ<a href="/privacy" target="_blank" rel="noopener">นโยบายความเป็นส่วนตัว (PDPA)</a>และยินยอมให้เก็บข้อมูลเพื่อจัดส่งสินค้า</span>
         </label>
         <button class="btn primary lg block" id="pay-btn" type="submit">ดำเนินการชำระเงิน · ${thb(total)}</button>
-        <p class="muted sm center">ระบบจะตรวจสอบราคา สต๊อก และโค้ดส่วนลดอีกครั้งก่อนเปิดหน้าชำระเงินอย่างปลอดภัย</p>
+        <p class="muted sm center">ระบบจะตรวจสอบราคา สต๊อก โค้ดส่วนลด และยืนยันตัวตนอีกครั้งก่อนเปิดหน้าชำระเงินอย่างปลอดภัย</p>
       </form>
       <aside class="card pad checkout-summary">
         <h2>สรุปคำสั่งซื้อ</h2>
@@ -459,7 +507,7 @@ async function checkoutView(_m, _url, seq) {
     </div>
   </div>`;
 
-  let appliedCoupon = null; // { code, discount }
+  let appliedCoupon = null;
   const updateTotals = (discount, code) => {
     const t = subtotal - discount + shipping;
     $("#sum-discount-row").classList.toggle("hidden", !discount);
@@ -492,10 +540,17 @@ async function checkoutView(_m, _url, seq) {
     }
   });
 
+  if (usingTurnstile) mountTurnstile(seq);
+
   $("#checkout-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     const btn = $("#pay-btn");
+    const btnText = `ดำเนินการชำระเงิน · ${thb(subtotal - (appliedCoupon?.discount || 0) + shipping)}`;
+    if (usingTurnstile && !turnstileToken) {
+      toast("กรุณารอยืนยัน Turnstile ให้สำเร็จก่อนชำระเงิน", true);
+      return;
+    }
     const body = {
       items: cart.map((x) => ({ slug: x.slug, qty: x.qty })),
       name: String(fd.get("name") || "").trim(),
@@ -504,6 +559,7 @@ async function checkoutView(_m, _url, seq) {
       payment_method: fd.get("payment_method") || "promptpay",
       coupon_code: appliedCoupon?.code || "",
       consent: fd.get("consent") === "on",
+      turnstile_token: turnstileToken,
     };
     if (hasPhysical) {
       body.address = String(fd.get("address") || "").trim();
@@ -522,10 +578,51 @@ async function checkoutView(_m, _url, seq) {
       location.href = res.url;
     } catch (err) {
       toast(err.message, true);
+      if (err.code === "shop_closed") {
+        shopClosed = { enabled: true, message: err.message };
+        navigate("/cart");
+        return;
+      }
+      if (err.code === "captcha_failed") turnstileToken = "";
       btn.disabled = false;
-      btn.textContent = `ดำเนินการชำระเงิน · ${thb(subtotal - (appliedCoupon?.discount || 0) + shipping)}`;
+      btn.textContent = btnText;
     }
   });
+}
+
+function mountTurnstile(seq) {
+  const tryMount = () => {
+    if (seq !== routeSeq) return true;
+    const box = $("#turnstile-widget");
+    if (!box || !window.turnstile) return false;
+    try {
+      turnstileWidgetId = window.turnstile.render(box, {
+        sitekey: turnstileCfg.siteKey,
+        callback: (token) => {
+          turnstileToken = token;
+          const n = $("#turnstile-note");
+          if (n) { n.textContent = "✓ ยืนยันสำเร็จ — กดชำระเงินได้เลย"; n.classList.add("ok-text"); }
+        },
+        "expired-callback": () => {
+          turnstileToken = "";
+          const n = $("#turnstile-note");
+          if (n) { n.textContent = "การยืนยันหมดอายุ กรุณาแกะกล่องใหม่"; n.classList.remove("ok-text"); }
+        },
+        "error-callback": () => {
+          const n = $("#turnstile-note");
+          if (n) n.textContent = "โหลด Turnstile ไม่สำเร็จ — ตรวจอินเทอร์เน็ตหรือปิดตัวบล็อกโฆษณาแล้วรีเฟรช";
+          return true;
+        },
+        theme: "light",
+      });
+    } catch { return true; }
+    return true;
+  };
+  let tries = 0;
+  const timer = setInterval(() => {
+    tries++;
+    if (tryMount() || seq !== routeSeq || tries > 60) clearInterval(timer);
+  }, 200);
 }
 
 /* ── คำสั่งซื้อ / ติดตาม ── */
@@ -684,8 +781,8 @@ function legalView(which) {
   </section>`;
 }
 
-/* ── โทนสีจากตั้งค่าร้าน (ปรับได้ที่ /admin.html) ── */
-(async function applyTheme() {
+/* ── ตั้งค่าร้าน: ธีมสี / ปิดขาย / Turnstile (จาก /api/config) ── */
+(async function applyStoreConfig() {
   try {
     const data = await api("/api/config");
     const t = data.theme || {};
@@ -694,7 +791,10 @@ function legalView(which) {
     if (t.brand) root.setProperty("--brand", t.brand);
     if (t.brandStrong) root.setProperty("--brand-strong", t.brandStrong);
     if (t.accent) root.setProperty("--accent", t.accent);
-  } catch { /* ใช้สีเริ่มต้น */ }
+    shopClosed = { enabled: Boolean(data.closed?.enabled), message: data.closed?.message || "" };
+    turnstileCfg = { enabled: Boolean(data.turnstile?.enabled), siteKey: data.turnstile?.site_key || "" };
+    if (turnstileCfg.enabled) ensureTurnstileScript();
+  } catch { /* ใช้ค่าเริ่มต้น */ }
 })();
 
 updateBadge();
